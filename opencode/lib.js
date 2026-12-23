@@ -2,7 +2,7 @@
 import { appendFile, readFile, rename, stat, unlink } from 'node:fs/promises'
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
-const RESERVED = new Set(['user', 'system', 'all', 'everyone', 'here'])
+const RESERVED = new Set(['user', 'system', 'all', 'both', 'everyone', 'here'])
 
 // Names a session may ask for: what the web UI produces when renaming, minus human and broadcast names.
 export function validName(name) {
@@ -53,7 +53,14 @@ export async function takeNotes(queueFile, now = Date.now() / 1000) {
 // Like agents.move_notes: keep the notes of an identity that was renamed before it read them.
 export async function moveNotes(oldFile, newFile) {
   const notes = await takeNotes(oldFile)
-  if (notes.length) await appendFile(newFile, notes.map(note => JSON.stringify(note) + '\n').join(''))
+  if (!notes.length) return
+  const lines = notes.map(note => JSON.stringify(note) + '\n').join('')
+  try {
+    await appendFile(newFile, lines)
+  } catch (error) {
+    await appendFile(oldFile, lines) // put them back rather than lose them
+    throw error
+  }
 }
 
 async function exists(path) {
@@ -93,6 +100,9 @@ export function promptsFor(notes) {
 
 // The plugin fills in who is speaking, so the model never chooses an identity.
 export const IDENTITY_FIELDS = { chat_join: 'name' }
+
+// Renaming goes through join, which validates the name, so chat_claim is not offered.
+export const HIDDEN_TOOLS = new Set(['chat_claim'])
 
 export function identityField(tool) {
   return IDENTITY_FIELDS[tool] ?? 'sender'

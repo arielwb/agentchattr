@@ -3,7 +3,7 @@ import { mkdtemp, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { McpClient, loopbackUrl, parseSse, promptsFor, takeNotes, toolInput, withIdentity } from './lib.js'
+import { McpClient, loopbackUrl, moveNotes, parseSse, promptsFor, takeNotes, toolInput, validName, withIdentity } from './lib.js'
 
 test('only loopback http addresses are accepted', () => {
   for (const ok of ['http://127.0.0.1:8300', 'http://localhost:8200/mcp', 'http://[::1]:8300']) {
@@ -33,6 +33,22 @@ test('notes are taken once, oldest first, and stale ones dropped', async () => {
   assert.deepEqual(notes.map(n => n.channel ?? n.job_id), ['general', 3])
   assert.deepEqual(await takeNotes(queue, now), [])
   assert.deepEqual(await readdir(dir), [])
+})
+
+test('notes survive a rename whose destination cannot be written', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentchattr-'))
+  const old = join(dir, 'opencode_queue.jsonl')
+  await writeFile(old, JSON.stringify({ at: Date.now() / 1000, channel: 'general' }) + '\n')
+  await assert.rejects(moveNotes(old, join(dir, 'missing', 'alpha_queue.jsonl')))
+  assert.equal((await takeNotes(old)).length, 1)
+  await writeFile(old, JSON.stringify({ at: Date.now() / 1000, channel: 'dev' }) + '\n')
+  await moveNotes(old, join(dir, 'alpha_queue.jsonl'))
+  assert.deepEqual((await takeNotes(join(dir, 'alpha_queue.jsonl'))).map(n => n.channel), ['dev'])
+})
+
+test('reserved and malformed chat names are refused', () => {
+  for (const ok of ['alpha', 'code-review', 'a1']) assert.ok(validName(ok))
+  for (const bad of ['user', 'all', 'both', 'Alpha', '-x', '../x', 'a'.repeat(33), '']) assert.ok(!validName(bad))
 })
 
 test('every place to read goes into one prompt; custom prompts pass through', () => {

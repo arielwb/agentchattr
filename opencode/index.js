@@ -2,7 +2,7 @@
 // It talks only to agentchattr on loopback, and sends only what a session passes to its tools.
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { McpClient, loopbackUrl, moveNotes, promptsFor, queueName, takeNotes, toolInput, validName, withIdentity } from './lib.js'
+import { HIDDEN_TOOLS, McpClient, loopbackUrl, moveNotes, promptsFor, queueName, takeNotes, toolInput, validName, withIdentity } from './lib.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const NAMESPACE = 'agentchattr'
@@ -48,7 +48,7 @@ export default {
       const entry = {
         name: record.name, token: record.token, label: record.label ?? null, verified,
         mcp: new McpClient(mcpUrl, record.token), rulesEpoch: 0, triggers: 0, busy: false,
-        pending: [], polling: false, retryAt: 0, closed: false,
+        pending: [], polling: false, retryAt: 0, closed: false, recovering: false, claimAt: 0,
       }
       sessions.set(sessionID, entry)
       return entry
@@ -90,7 +90,7 @@ export default {
 
     async function connect(sessionID, name) {
       if (name !== undefined && !validName(name)) {
-        throw new Error('Chat names use 1-32 lowercase letters, digits and dashes, and cannot be user, system, all, everyone or here.')
+        throw new Error('Chat names use 1-32 lowercase letters, digits and dashes, and cannot be user, system, all, both, everyone or here.')
       }
       let entry = sessions.get(sessionID)
       if (!entry) {
@@ -100,12 +100,20 @@ export default {
           if (!(await heartbeat(sessionID, entry))) entry = undefined
         }
       }
+      let fresh = false
       if (!entry) {
         const registration = await register(name)
         entry = track(sessionID, { name: registration.name, token: registration.token }, true)
-        await save(sessionID, entry)
+        fresh = true
       }
-      if (name && entry.name !== name) await claim(entry, name)
+      if (name && entry.name !== name) {
+        try {
+          await claim(entry, name)
+        } catch (error) {
+          if (fresh) await disconnect(sessionID) // a failed join leaves no identity behind
+          throw error
+        }
+      }
       if (name) entry.label = name
       await save(sessionID, entry)
       await refreshCatalog(entry)
@@ -135,7 +143,7 @@ export default {
     // True when the identity is confirmed (possibly after re-registering), false when the
     // server rejected it, undefined when the chat is unreachable.
     async function heartbeat(sessionID, entry) {
-      if (!live(entry)) return false
+      if (!live(entry) || entry.recovering) return entry.recovering ? undefined : false
       let result
       try {
         result = await api(`/api/heartbeat/${encodeURIComponent(entry.name)}`, {
@@ -149,9 +157,13 @@ export default {
       if (status === 409 || status === 403) {
         // The token is gone (deregistered or superseded). Start a new identity and take the name back.
         entry.verified = false
+        entry.recovering = true
         try {
           const registration = await register(entry.label)
-          if (!live(entry)) return false
+          if (!live(entry)) {
+            await api(`/api/deregister/${encodeURIComponent(registration.name)}`, { method: 'POST', token: registration.token }).catch(() => {})
+            return false
+          }
           await entry.mcp.close()
           entry.token = registration.token
           entry.name = registration.name
@@ -163,11 +175,18 @@ export default {
           return entry.verified
         } catch {
           return undefined
+        } finally {
+          entry.recovering = false
         }
       }
       if (status !== 200) return false
       if (data.name && data.name !== entry.name) await rename(entry, data.name)
       entry.verified = !data.name || data.name === entry.name
+      // A name lost in recovery is retried now and then until it is free again.
+      if (entry.verified && entry.label && entry.name !== entry.label && Date.now() >= entry.claimAt) {
+        entry.claimAt = Date.now() + 30_000
+        await claim(entry, entry.label).catch(() => {})
+      }
       await save(sessionID, entry)
       return entry.verified
     }
@@ -255,7 +274,7 @@ export default {
           return { content: 'Left agentchattr.' }
         },
       })
-      for (const tool of catalog) {
+      for (const tool of catalog.filter(t => !HIDDEN_TOOLS.has(t.name))) {
         editor.add({
           name: tool.name,
           description: tool.description,

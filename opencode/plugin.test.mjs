@@ -108,6 +108,10 @@ test('sessions get separate identities and cannot speak for each other', async t
   await assert.rejects(p.call('join', 'ses_d', { name: '../evil' }), /lowercase/)
   await assert.rejects(p.call('join', 'ses_d', { name: 'user' }), /lowercase/)
   await assert.rejects(p.call('join', 'ses_d', { name: 'beta' }), /kept the name/)
+  await assert.rejects(p.call('chat_send', 'ses_d', { message: 'x' }), /has not joined/)
+  assert.equal(p.storage.has('session/ses_d'), false)
+  assert.deepEqual([...server.byToken.values()].sort(), ['alpha', 'beta'])
+  assert.equal(p.tools.has('chat_claim'), false)
   assert.ok(server.requests.every(r => r.url.startsWith('http://127.0.0.1:') && r.redirect === 'error'))
 })
 
