@@ -158,6 +158,20 @@ class AppAuthEndpointTests(unittest.TestCase):
         )
         self.assertEqual(stale.status_code, 409)
 
+    def test_heartbeat_reports_the_tokens_own_name_not_an_old_rename(self):
+        first = self.registry.register("claude")
+        second = self.registry.register("claude")
+        self.registry.claim("claude-1", "alpha")
+        self.registry.claim("alpha", "gamma")  # renames chain alpha -> gamma
+        self.registry.claim("claude-2", "alpha", exact=True)  # second now holds "alpha"
+
+        beat = asyncio.run(app.heartbeat(
+            "alpha", FakeRequest(headers={"authorization": f"Bearer {second['token']}"})))
+        self.assertEqual(beat["name"], "alpha")
+        beat = asyncio.run(app.heartbeat(
+            "gamma", FakeRequest(headers={"authorization": f"Bearer {first['token']}"})))
+        self.assertEqual(beat["name"], "gamma")
+
     def test_deregister_uses_authenticated_identity_not_path_text(self):
         inst = self.registry.register("claude")
 

@@ -2420,6 +2420,11 @@ async def heartbeat(agent_name: str, request: Request):
         await broadcast_status()
     # Return canonical name so wrapper can track renames
     resp = {"ok": True, "name": current_name}
+    if auth_inst:
+        # The token names its own instance. A rename chain may point at another agent
+        # that later took this name, so it is only consulted for unauthenticated callers.
+        resp["pending"] = auth_inst.get("state") == "pending"
+        return resp
     if registry:
         # Follow rename chain (e.g. claude-2 was renamed to claude-music)
         canonical = registry.resolve_name(current_name)
