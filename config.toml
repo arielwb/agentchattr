@@ -86,6 +86,14 @@ mcp_transport = "http"
 mcp_http_key = "url"
 enter_backend = "wm_setfocus"
 
+# OpenCode sessions join through the plugin in ./opencode (see PRIVATE_FORK.md),
+# not through wrapper.py. Each session that joins gets its own identity.
+[agents.opencode]
+command = "opencode"
+cwd = ".."
+color = "#f59e0b"
+label = "OpenCode"
+
 [agents.minimax]
 type = "api"
 base_url = "https://api.minimax.io/v1"
