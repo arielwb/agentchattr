@@ -15,6 +15,23 @@ from pathlib import Path
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
 
+# The page may only load from and connect to this server, so a message cannot make
+# the browser fetch a remote image, script or font. Links still open on click.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "frame-ancestors 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+])
+
 
 def _parse_args():
     parser = argparse.ArgumentParser(
@@ -128,6 +145,8 @@ def main():
             "Cache-Control": "no-store",
             # Stop other sites framing the page and tricking clicks onto its buttons.
             "X-Frame-Options": "SAMEORIGIN",
+            "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+            "Referrer-Policy": "no-referrer",
         })
 
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
