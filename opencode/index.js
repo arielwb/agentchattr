@@ -37,14 +37,39 @@ export default {
       return { status: res.status, data }
     }
 
+    const recordKey = sessionID => `session/${sessionID}`
+    const store = (sessionID, { name, token, label }) =>
+      ctx.storage.set(recordKey(sessionID), { name, token, label: label ?? null, directory })
+
     async function save(sessionID, entry) {
-      if (!live(entry)) return
-      await ctx.storage.set(`session/${sessionID}`, { name: entry.name, token: entry.token, label: entry.label ?? null, directory })
+      if (live(entry) && await owns(sessionID, entry)) await store(sessionID, entry)
+    }
+
+    function drop(sessionID, entry) {
+      entry.closed = true
+      if (sessions.get(sessionID) === entry) sessions.delete(sessionID)
+      return entry.mcp.close()
+    }
+
+    // Every location runs its own copy of this plugin, and a session can move between them.
+    // The stored record says which copy speaks for the session; no record means it left.
+    async function owns(sessionID, entry) {
+      let record
+      try {
+        record = await ctx.storage.get(recordKey(sessionID))
+      } catch {
+        return false // unknown, so neither act on the identity nor forget it
+      }
+      if (record?.directory === directory) return true
+      // Prompts already taken from the queue exist only here: deliver them before handing over.
+      if (!record || !entry.pending.length) void drop(sessionID, entry)
+      return false
     }
 
     // Restored identities are unverified: they deliver nothing until a heartbeat proves the token is still theirs.
     function track(sessionID, record, verified) {
-      sessions.get(sessionID)?.mcp.close()
+      const previous = sessions.get(sessionID)
+      if (previous) void drop(sessionID, previous)
       const entry = {
         name: record.name, token: record.token, label: record.label ?? null, verified,
         mcp: new McpClient(mcpUrl, record.token), rulesEpoch: 0, triggers: 0, busy: false,
@@ -96,28 +121,43 @@ export default {
       await ctx.tool.reload()
     }
 
-    const joining = new Map()
-    function connect(sessionID, name) {
-      const run = (joining.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(() => connectNow(sessionID, name))
-      joining.set(sessionID, run)
-      return run.finally(() => { if (joining.get(sessionID) === run) joining.delete(sessionID) })
+    const running = new Map()
+    function oneAtATime(sessionID, task) {
+      const run = (running.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(task)
+      running.set(sessionID, run)
+      return run.finally(() => { if (running.get(sessionID) === run) running.delete(sessionID) })
+    }
+    const connect = (sessionID, name) => oneAtATime(sessionID, () => connectNow(sessionID, name))
+    const leave = sessionID => oneAtATime(sessionID, () => disconnect(sessionID))
+
+    async function current(sessionID) {
+      const entry = sessions.get(sessionID)
+      return entry && await owns(sessionID, entry) ? entry : undefined
+    }
+
+    // The session joined in another location and moved here: this copy speaks for it from now on.
+    async function takeOver(sessionID) {
+      const stored = await ctx.storage.get(recordKey(sessionID))
+      if (!stored?.token || !queueName(stored.name)) return undefined
+      await store(sessionID, stored)
+      const entry = track(sessionID, stored, false)
+      await heartbeat(sessionID, entry)
+      return entry
     }
 
     async function connectNow(sessionID, name) {
       if (name !== undefined && !validName(name)) {
         throw new Error('Chat names use 1-32 lowercase letters, digits and dashes, and cannot be user, system, all, both, everyone or here.')
       }
-      let entry = sessions.get(sessionID)
+      let entry = await current(sessionID)
       if (!entry) {
-        const stored = await ctx.storage.get(`session/${sessionID}`)
-        if (stored?.token && queueName(stored.name)) {
-          entry = track(sessionID, stored, false)
-          if (!(await heartbeat(sessionID, entry))) entry = undefined
-        }
+        entry = await takeOver(sessionID)
+        if (!entry?.verified) entry = undefined
       }
       let fresh = false
       if (!entry) {
         const registration = await register(name)
+        await store(sessionID, { name: registration.name, token: registration.token })
         entry = track(sessionID, { name: registration.name, token: registration.token }, true)
         fresh = true
       }
@@ -137,12 +177,12 @@ export default {
 
     async function disconnect(sessionID) {
       const entry = sessions.get(sessionID)
-      sessions.delete(sessionID)
-      await ctx.storage.remove(`session/${sessionID}`)
-      if (!entry) return
-      entry.closed = true
-      await entry.mcp.close()
-      await api(`/api/deregister/${encodeURIComponent(entry.name)}`, { method: 'POST', token: entry.token }).catch(() => {})
+      const identity = (await ctx.storage.get(recordKey(sessionID))) ?? entry
+      // Remove the record first: other copies then read the lost token as leaving, not as a restart to recover from.
+      await ctx.storage.remove(recordKey(sessionID))
+      if (entry) await drop(sessionID, entry)
+      if (!identity?.token) return
+      await api(`/api/deregister/${encodeURIComponent(identity.name)}`, { method: 'POST', token: identity.token }).catch(() => {})
     }
 
     function joinedText(entry) {
@@ -159,6 +199,8 @@ export default {
     // server rejected it, undefined when the chat is unreachable.
     async function heartbeat(sessionID, entry) {
       if (!live(entry) || entry.recovering) return entry.recovering ? undefined : false
+      if (!(await owns(sessionID, entry))) return false
+      const before = `${entry.name} ${entry.label}`
       let result
       try {
         result = await api(`/api/heartbeat/${encodeURIComponent(entry.name)}`, {
@@ -171,11 +213,13 @@ export default {
       const { status, data } = result
       if (status === 409 || status === 403) {
         // The token is gone (deregistered or superseded). Start a new identity and take the name back.
+        if (entry.recovering) return undefined
         entry.verified = false
         entry.recovering = true
         try {
+          if (!(await owns(sessionID, entry))) return false
           const registration = await register(entry.label)
-          if (!live(entry)) {
+          if (!live(entry) || !(await owns(sessionID, entry))) {
             await api(`/api/deregister/${encodeURIComponent(registration.name)}`, { method: 'POST', token: registration.token }).catch(() => {})
             return false
           }
@@ -202,7 +246,7 @@ export default {
         entry.claimAt = Date.now() + 30_000
         await claim(entry, entry.label).then(() => { entry.reclaim = false }, () => {})
       }
-      await save(sessionID, entry)
+      if (`${entry.name} ${entry.label}` !== before) await save(sessionID, entry)
       return entry.verified
     }
 
@@ -245,7 +289,7 @@ export default {
       if (entry.polling || !entry.verified || !live(entry) || Date.now() < entry.retryAt) return
       entry.polling = true
       try {
-        entry.pending.push(...promptsFor(await takeNotes(queueFile(entry.name))))
+        if (await owns(sessionID, entry)) entry.pending.push(...promptsFor(await takeNotes(queueFile(entry.name))))
         while (entry.pending.length && live(entry)) {
           await deliver(sessionID, entry, entry.pending[0])
           entry.pending.shift()
@@ -260,32 +304,25 @@ export default {
       }
     }
 
-    const sessionOf = context => {
-      const entry = sessions.get(context.sessionID)
-      if (!entry) throw new Error('This session has not joined agentchattr. Call tools.agentchattr.join first, or run /agentchattr.')
+    const sessionOf = async ({ sessionID }) => {
+      const entry = await oneAtATime(sessionID, async () => await current(sessionID) ?? await takeOver(sessionID))
+      if (!entry) throw new Error('This session is not in agentchattr. Only the user can add it, by running /agentchattr here. Carry on without the chat.')
       return entry
     }
 
     await ctx.tool.transform(editor => {
       editor.namespace({
         name: NAMESPACE,
-        description: 'Local agentchattr room shared with other agents and the human. Call join first; your identity is per session.',
+        description: 'Local agentchattr room shared with other agents and the human. Works only in sessions the user added with /agentchattr; your identity is per session.',
       })
       const toolOptions = { namespace: NAMESPACE, codemode: true }
-      editor.add({
-        name: 'join',
-        description: 'Join the local agentchattr room as this session. Optional name sets the chat name others mention (for example "reviewer").',
-        input: { type: 'object', properties: { name: { type: 'string', description: '1-32 lowercase letters, digits and dashes' } } },
-        options: toolOptions,
-        execute: async (input, context) => ({ content: joinedText(await connect(context.sessionID, input?.name?.trim() || undefined)) }),
-      })
       editor.add({
         name: 'leave',
         description: 'Leave the agentchattr room and stop mention notifications for this session.',
         input: { type: 'object', properties: {} },
         options: toolOptions,
         execute: async (_input, context) => {
-          await disconnect(context.sessionID)
+          await leave(context.sessionID)
           return { content: 'Left agentchattr.' }
         },
       })
@@ -296,7 +333,7 @@ export default {
           input: toolInput(tool.name, tool.inputSchema),
           options: toolOptions,
           execute: async (input, context) => {
-            const entry = sessionOf(context)
+            const entry = await sessionOf(context)
             return { content: await entry.mcp.callTool(tool.name, withIdentity(tool.name, tool.inputSchema, input ?? {}, entry.name)) }
           },
         })
@@ -310,8 +347,8 @@ export default {
         execute: async ({ sessionID, prompt }) => {
           const arg = (prompt?.text ?? '').trim()
           if (arg === 'leave') {
-            await disconnect(sessionID)
-            await ctx.session.synthetic({ sessionID, text: 'Left agentchattr.' })
+            await leave(sessionID)
+            await ctx.session.synthetic({ sessionID, text: 'Left agentchattr.', resume: false }) // a note, not a turn
             return
           }
           const entry = await connect(sessionID, arg || undefined)

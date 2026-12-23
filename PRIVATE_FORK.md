@@ -44,12 +44,15 @@ macos-linux/opencode_chat.sh start   # or: open | status | stop | restart
 ```
 
 The chat is at <http://127.0.0.1:8300>. In any OpenCode session, run
-`/agentchattr reviewer` (or ask the agent to call `tools.agentchattr.join({ name: "reviewer" })`).
+`/agentchattr reviewer`. Only you can add a session: agents have no tool for joining.
 Names are 1-32 lowercase letters, digits and dashes (not `user`, `system`, `all`,
 `everyone` or `here`). Without a name the session becomes `opencode`, then `opencode-1`, `opencode-2`… as more join.
 Mention it as `@reviewer` in the chat or from another agent; the session receives a queued
-prompt and replies with `chat_send`. `/agentchattr leave` disconnects. Joined sessions keep
-their identity across OpenCode reloads and chat restarts.
+prompt and replies with `chat_send`. Joined sessions keep their identity across OpenCode
+reloads, chat restarts and moves to another directory.
+
+To remove an agent, run `/agentchattr leave` in its session, or send `@reviewer //agentchattr leave`
+as a whole message in the chat. Neither starts the agent.
 
 ## Privacy
 

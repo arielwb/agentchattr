@@ -53,11 +53,12 @@ function fakeServer() {
   return server
 }
 
-async function start({ storage = new Map(), failPrompts = 0 } = {}) {
-  const dataDir = await mkdtemp(join(tmpdir(), 'agentchattr-plugin-'))
+async function start({ storage = new Map(), failPrompts = 0, directory = '/work', dataDir } = {}) {
+  dataDir ??= await mkdtemp(join(tmpdir(), 'agentchattr-plugin-'))
   const tools = new Map()
   const commands = new Map()
   const prompts = []
+  const notes = []
   let toolTransform
   const runTools = () => {
     tools.clear()
@@ -65,7 +66,7 @@ async function start({ storage = new Map(), failPrompts = 0 } = {}) {
   }
   const ctx = {
     options: { dataDir, heartbeatMs: 40, pollMs: 15, retryMs: 30 },
-    location: { directory: '/work' },
+    location: { directory },
     storage: {
       get: async key => storage.get(key),
       set: async (key, value) => { storage.set(key, value) },
@@ -80,13 +81,14 @@ async function start({ storage = new Map(), failPrompts = 0 } = {}) {
         prompts.push(input)
       },
       get: async () => ({}),
-      synthetic: async () => {},
+      synthetic: async input => { notes.push(input) },
       command: async () => { throw new Error('no command') },
     },
   }
   const cleanup = await plugin.setup(ctx)
   const call = async (tool, sessionID, input = {}) => (await tools.get(tool).execute(input, { sessionID })).content
-  return { ctx, dataDir, tools, commands, prompts, storage, cleanup, call }
+  const command = (sessionID, text) => commands.get('agentchattr').execute({ sessionID, prompt: { text } })
+  return { ctx, dataDir, tools, commands, prompts, notes, storage, cleanup, call, command }
 }
 
 let server
@@ -98,17 +100,19 @@ test.beforeEach(() => {
 test('sessions get separate identities and cannot speak for each other', async t => {
   const p = await start()
   t.after(p.cleanup)
-  assert.match(await p.call('join', 'ses_a', { name: 'alpha' }), /@alpha/)
-  assert.match(await p.call('join', 'ses_b', { name: 'beta' }), /@beta/)
+  await p.command('ses_a', 'alpha')
+  await p.command('ses_b', 'beta')
+  assert.match(p.notes[0].text, /@alpha/)
+  assert.match(p.notes[1].text, /@beta/)
   await p.call('chat_send', 'ses_a', { message: 'from a', sender: 'beta' })
   await p.call('chat_send', 'ses_b', { message: 'from b' })
   assert.deepEqual(server.sends.map(s => [server.byToken.get(s.token), s.args.sender, s.args.message]),
     [['alpha', 'alpha', 'from a'], ['beta', 'beta', 'from b']])
-  await assert.rejects(p.call('chat_send', 'ses_c', { message: 'x' }), /has not joined/)
-  await assert.rejects(p.call('join', 'ses_d', { name: '../evil' }), /lowercase/)
-  await assert.rejects(p.call('join', 'ses_d', { name: 'user' }), /lowercase/)
-  await assert.rejects(p.call('join', 'ses_d', { name: 'beta' }), /kept the name/)
-  await assert.rejects(p.call('chat_send', 'ses_d', { message: 'x' }), /has not joined/)
+  await assert.rejects(p.call('chat_send', 'ses_c', { message: 'x' }), /is not in agentchattr/)
+  await assert.rejects(p.command('ses_d', '../evil'), /lowercase/)
+  await assert.rejects(p.command('ses_d', 'user'), /lowercase/)
+  await assert.rejects(p.command('ses_d', 'beta'), /kept the name/)
+  await assert.rejects(p.call('chat_send', 'ses_d', { message: 'x' }), /is not in agentchattr/)
   assert.equal(p.storage.has('session/ses_d'), false)
   assert.deepEqual([...server.byToken.values()].sort(), ['alpha', 'beta'])
   assert.equal(p.tools.has('chat_claim'), false)
@@ -118,8 +122,8 @@ test('sessions get separate identities and cannot speak for each other', async t
 test('a mention reaches only the mentioned session', async t => {
   const p = await start()
   t.after(p.cleanup)
-  await p.call('join', 'ses_a', { name: 'alpha' })
-  await p.call('join', 'ses_b', { name: 'beta' })
+  await p.command('ses_a', 'alpha')
+  await p.command('ses_b', 'beta')
   await writeFile(join(p.dataDir, 'beta_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'general' }) + '\n')
   await sleep(150)
   assert.deepEqual(p.prompts.map(x => x.sessionID), ['ses_b'])
@@ -130,7 +134,7 @@ test('a mention reaches only the mentioned session', async t => {
 test('a failed delivery is kept and retried', async t => {
   const p = await start({ failPrompts: 1 })
   t.after(p.cleanup)
-  await p.call('join', 'ses_a', { name: 'alpha' })
+  await p.command('ses_a', 'alpha')
   await writeFile(join(p.dataDir, 'alpha_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'dev' }) + '\n')
   await sleep(200)
   assert.equal(p.prompts.length, 1)
@@ -154,7 +158,7 @@ test('a restored identity whose token is stale never reads the current owner\'s 
 test('a named identity takes its name back after the server forgets it', async t => {
   const p = await start()
   t.after(p.cleanup)
-  await p.call('join', 'ses_a', { name: 'alpha' })
+  await p.command('ses_a', 'alpha')
   server.byToken.clear()
   await sleep(150)
   assert.equal(p.storage.get('session/ses_a').name, 'alpha')
@@ -164,7 +168,7 @@ test('a named identity takes its name back after the server forgets it', async t
 test('a rename from the UI sticks and leaves the old queue to its next owner', async t => {
   const p = await start()
   t.after(p.cleanup)
-  await p.call('join', 'ses_a', { name: 'alpha' })
+  await p.command('ses_a', 'alpha')
   const token = [...server.byToken].find(([, n]) => n === 'alpha')[0]
   server.byToken.set(token, 'gamma')
   await sleep(100) // a heartbeat reports the new name
@@ -179,19 +183,78 @@ test('a rename from the UI sticks and leaves the old queue to its next owner', a
 test('overlapping joins for one session end with one identity', async t => {
   const p = await start()
   t.after(p.cleanup)
-  await Promise.allSettled([p.call('join', 'ses_a', { name: 'alpha' }), p.call('join', 'ses_a', { name: 'alpha' })])
+  await Promise.allSettled([p.command('ses_a', 'alpha'), p.command('ses_a', 'alpha')])
   assert.deepEqual([...server.byToken.values()], ['alpha'])
   assert.equal(p.storage.get('session/ses_a').name, 'alpha')
 })
 
 test('leaving stops heartbeats and deliveries; cleanup stops everything', async t => {
   const p = await start()
-  await p.call('join', 'ses_a', { name: 'alpha' })
+  await p.command('ses_a', 'alpha')
   await p.call('leave', 'ses_a')
   assert.equal(p.storage.has('session/ses_a'), false)
-  await p.call('join', 'ses_b', { name: 'beta' })
+  await p.command('ses_b', 'beta')
   p.cleanup()
   const seen = server.requests.length
   await sleep(150)
   assert.equal(server.requests.length, seen)
+})
+
+test('agents are not offered a way to join by themselves', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await p.command('ses_a', 'alpha')
+  assert.equal(p.tools.has('join'), false)
+  await assert.rejects(p.call('chat_send', 'ses_b', { message: '@all hi' }), /Only the user can add it/)
+  assert.deepEqual([...server.byToken.values()], ['alpha'])
+  assert.deepEqual(server.sends, [])
+})
+
+test('leaving does not start the agent', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await p.command('ses_a', 'alpha')
+  await p.command('ses_a', 'leave')
+  assert.equal(p.notes.at(-1).text, 'Left agentchattr.')
+  assert.equal(p.notes.at(-1).resume, false)
+})
+
+test('a session that moved leaves for good from its new location', async t => {
+  const old = await start()
+  const moved = await start({ storage: old.storage, dataDir: old.dataDir, directory: '/worktree' })
+  t.after(() => { old.cleanup(); moved.cleanup() })
+  await old.command('ses_a', 'alpha')
+  await moved.command('ses_a', 'leave')
+  await sleep(200) // several heartbeats of the old location
+  assert.deepEqual([...server.byToken.values()], [])
+  assert.equal(old.storage.has('session/ses_a'), false)
+})
+
+test('a session that moved keeps its identity, and only its new location speaks for it', async t => {
+  const old = await start()
+  await old.command('ses_a', 'alpha')
+  const moved = await start({ storage: old.storage, dataDir: old.dataDir, directory: '/worktree' })
+  t.after(() => { old.cleanup(); moved.cleanup() })
+  await Promise.all([moved.call('chat_send', 'ses_a', { message: 'one' }), moved.call('chat_send', 'ses_a', { message: 'two' })])
+  assert.deepEqual(server.sends.map(s => s.args.sender), ['alpha', 'alpha'])
+  assert.deepEqual([...server.byToken.values()], ['alpha'])
+  await sleep(100)
+  assert.equal(old.storage.get('session/ses_a').directory, '/worktree')
+  await writeFile(join(old.dataDir, 'alpha_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'general' }) + '\n')
+  await sleep(200)
+  assert.equal(old.prompts.length, 0)
+  assert.equal(moved.prompts.length, 1)
+})
+
+test('prompts already taken are delivered before a moved session is handed over', async t => {
+  const old = await start({ failPrompts: 3 })
+  t.after(() => old.cleanup())
+  await old.command('ses_a', 'alpha')
+  await writeFile(join(old.dataDir, 'alpha_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'dev' }) + '\n')
+  await sleep(90) // taken from the queue, delivery still failing
+  const moved = await start({ storage: old.storage, dataDir: old.dataDir, directory: '/worktree' })
+  t.after(() => moved.cleanup())
+  await moved.call('chat_send', 'ses_a', { message: 'hi' })
+  await sleep(250)
+  assert.equal(old.prompts.length + moved.prompts.length, 1)
 })
