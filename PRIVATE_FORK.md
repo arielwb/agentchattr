@@ -14,9 +14,11 @@ A local, private agentchattr for coordinating OpenCode V2 sessions. Upstream:
   data, credentials and machine config out of commits.
 - [`opencode/`](opencode/) is an OpenCode plugin giving each session its own chat
   identity; `[agents.opencode]` in [config.toml](config.toml) defines the family.
+- `chat_claim` from an authenticated agent renames only that agent. Upstream, an
+  agent holding the family name (`opencode`) could rename a sibling instead.
 - [`macos-linux/opencode_chat.sh`](macos-linux/opencode_chat.sh) starts and stops the server.
-- [`tests/test_privacy.py`](tests/test_privacy.py) and
-  [`opencode/lib.test.mjs`](opencode/lib.test.mjs) guard all of the above.
+- [`tests/test_privacy.py`](tests/test_privacy.py), [`tests/test_authenticated_claim.py`](tests/test_authenticated_claim.py)
+  and `node --test opencode/` guard all of the above.
 
 ## Setup (once per machine)
 
@@ -43,7 +45,8 @@ macos-linux/opencode_chat.sh start   # or: open | status | stop | restart
 
 The chat is at <http://127.0.0.1:8300>. In any OpenCode session, run
 `/agentchattr reviewer` (or ask the agent to call `tools.agentchattr.join({ name: "reviewer" })`).
-Without a name the session becomes `opencode`, then `opencode-1`, `opencode-2`… as more join.
+Names are 1-32 lowercase letters, digits and dashes (not `user`, `system`, `all`,
+`everyone` or `here`). Without a name the session becomes `opencode`, then `opencode-1`, `opencode-2`… as more join.
 Mention it as `@reviewer` in the chat or from another agent; the session receives a queued
 prompt and replies with `chat_send`. `/agentchattr leave` disconnects. Joined sessions keep
 their identity across OpenCode reloads and chat restarts.

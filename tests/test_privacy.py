@@ -33,6 +33,7 @@ ALLOWED_URLS = {
 GUARD = '''
 import os, socket
 _log = os.environ["PRIVACY_GUARD_LOG"]
+open(_log + ".loaded", "w").close()  # proves the guard ran in the server process
 _ok = {"127.0.0.1", "::1", "localhost", "0.0.0.0", None, ""}
 def _note(what, host):
     if isinstance(host, bytes):
@@ -119,6 +120,7 @@ class NoOutboundTrafficAtRuntime(unittest.TestCase):
     """Start the real server and use it; any non-loopback lookup or connection fails the test."""
 
     def test_startup_messaging_attachments_and_idle(self):
+        import run
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "guard").mkdir()
@@ -133,7 +135,9 @@ class NoOutboundTrafficAtRuntime(unittest.TestCase):
         self.addCleanup(proc.wait, 10)
         self.addCleanup(proc.terminate)
         base = f"http://127.0.0.1:{port}"
-        html = self._get(base + "/")
+        html, headers = self._get(base + "/")
+        self.assertEqual(headers["Content-Security-Policy"], run.CONTENT_SECURITY_POLICY)
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         token = re.search(r'__SESSION_TOKEN__="([0-9a-f]+)"', html).group(1)
 
         agent = self._post(base + "/api/register", {"base": "opencode"})
@@ -152,13 +156,14 @@ class NoOutboundTrafficAtRuntime(unittest.TestCase):
             headers={"Accept": "application/json, text/event-stream"}, parse=False)
         time.sleep(3)  # idle background loops
         self.assertIsNone(proc.poll(), proc.stdout.read().decode() if proc.poll() is not None else "")
+        self.assertTrue(Path(f"{log}.loaded").exists(), "network guard did not load")
         self.assertFalse(log.exists() and log.read_text(), log.read_text() if log.exists() else "")
 
     def _get(self, url):
         for _ in range(100):
             try:
                 with urllib.request.urlopen(url, timeout=2) as r:
-                    return r.read().decode()
+                    return r.read().decode(), r.headers
             except OSError:
                 time.sleep(0.1)
         self.fail("server did not start")
@@ -175,7 +180,10 @@ class NoOutboundTrafficAtRuntime(unittest.TestCase):
 class PrivateFilesStayLocal(unittest.TestCase):
     PRIVATE = ["data/agentchattr_log.jsonl", "data/registry.json", "uploads/a.png", "config.local.toml",
                ".env", ".env.local", ".venv/bin/python", "opencode/node_modules/x/index.js", "server.log",
-               "elsewhere/x_queue.jsonl", "certs/me.pem"]
+               "elsewhere/x_queue.jsonl", "certs/me.pem", "private/jobs.json", "private/summaries.json",
+               "private/session_runs.json", "other.local.toml", "data/server.pid"]
+    # Uploads in a relocated upload directory have random hex names only the hook can match.
+    HOOK_ONLY = ["files/0123456789abcdef0123456789abcdef.png"]
 
     @unittest.skipUnless(shutil.which("git") and (ROOT / ".git").exists(), "needs the git checkout")
     def test_gitignore_covers_private_files(self):
@@ -196,7 +204,7 @@ class PrivateFilesStayLocal(unittest.TestCase):
         (repo / "ok.py").write_text("x = 1\n")
         git("add", "ok.py")
         self.assertEqual(subprocess.run([str(hook)], cwd=repo).returncode, 0)
-        for path in self.PRIVATE:
+        for path in self.PRIVATE + self.HOOK_ONLY:
             with self.subTest(path=path):
                 target = repo / path
                 target.parent.mkdir(parents=True, exist_ok=True)
