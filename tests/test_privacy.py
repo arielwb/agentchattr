@@ -184,7 +184,7 @@ class PrivateFilesStayLocal(unittest.TestCase):
                "private/session_runs.json", "other.local.toml", "data/server.pid",
                "private/registry.tmp"]
     # Uploads in a relocated upload directory have random hex names only the hook can match.
-    HOOK_ONLY = ["files/0123456789abcdef0123456789abcdef.png", "files/0123abcd.png"]
+    HOOK_ONLY = ["files/0123456789abcdef0123456789abcdef.png", "files/0123abcd.png", "data/é.jsonl", "notes/ü.log"]
 
     @unittest.skipUnless(shutil.which("git") and (ROOT / ".git").exists(), "needs the git checkout")
     def test_gitignore_covers_private_files(self):

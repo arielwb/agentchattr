@@ -48,7 +48,7 @@ export default {
       const entry = {
         name: record.name, token: record.token, label: record.label ?? null, verified,
         mcp: new McpClient(mcpUrl, record.token), rulesEpoch: 0, triggers: 0, busy: false,
-        pending: [], polling: false, retryAt: 0, closed: false, recovering: false, claimAt: 0,
+        pending: [], polling: false, retryAt: 0, closed: false, recovering: false, claimAt: 0, reclaim: false, previous: null,
       }
       sessions.set(sessionID, entry)
       return entry
@@ -68,15 +68,23 @@ export default {
       await rename(entry, name)
     }
 
+    // Our own claim: the old name was ours a moment ago, so its unread notes come along.
     async function rename(entry, name) {
       if (name === entry.name) return
+      if (!adopt(entry, name)) return
+      await moveNotes(queueFile(entry.previous), queueFile(name)).catch(() => {})
+    }
+
+    // A rename reported by the server (UI rename, slot renumbering): take the new name only.
+    // The old name may already belong to someone else, so its queue is left alone.
+    function adopt(entry, name) {
       if (!queueName(name)) {
         entry.verified = false // never build a path from an unexpected name
-        return
+        return false
       }
-      const old = entry.name
+      entry.previous = entry.name
       entry.name = name
-      await moveNotes(queueFile(old), queueFile(name)).catch(() => {})
+      return true
     }
 
     async function refreshCatalog(entry) {
@@ -88,7 +96,14 @@ export default {
       await ctx.tool.reload()
     }
 
-    async function connect(sessionID, name) {
+    const joining = new Map()
+    function connect(sessionID, name) {
+      const run = (joining.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(() => connectNow(sessionID, name))
+      joining.set(sessionID, run)
+      return run.finally(() => { if (joining.get(sessionID) === run) joining.delete(sessionID) })
+    }
+
+    async function connectNow(sessionID, name) {
       if (name !== undefined && !validName(name)) {
         throw new Error('Chat names use 1-32 lowercase letters, digits and dashes, and cannot be user, system, all, both, everyone or here.')
       }
@@ -169,7 +184,7 @@ export default {
           entry.name = registration.name
           entry.mcp = new McpClient(mcpUrl, entry.token)
           // Old notes stay put: the old name may already belong to someone else.
-          if (entry.label && entry.name !== entry.label) await claim(entry, entry.label).catch(() => {})
+          if (entry.label && entry.name !== entry.label) await claim(entry, entry.label).catch(() => { entry.reclaim = true })
           entry.verified = queueName(entry.name)
           await save(sessionID, entry)
           return entry.verified
@@ -180,12 +195,12 @@ export default {
         }
       }
       if (status !== 200) return false
-      if (data.name && data.name !== entry.name) await rename(entry, data.name)
+      if (data.name && data.name !== entry.name && adopt(entry, data.name) && entry.label) entry.label = data.name
       entry.verified = !data.name || data.name === entry.name
       // A name lost in recovery is retried now and then until it is free again.
-      if (entry.verified && entry.label && entry.name !== entry.label && Date.now() >= entry.claimAt) {
+      if (entry.verified && entry.reclaim && entry.name !== entry.label && Date.now() >= entry.claimAt) {
         entry.claimAt = Date.now() + 30_000
-        await claim(entry, entry.label).catch(() => {})
+        await claim(entry, entry.label).then(() => { entry.reclaim = false }, () => {})
       }
       await save(sessionID, entry)
       return entry.verified

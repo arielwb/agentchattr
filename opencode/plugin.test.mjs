@@ -161,6 +161,29 @@ test('a named identity takes its name back after the server forgets it', async t
   assert.equal([...server.byToken.values()].filter(n => n === 'alpha').length, 1)
 })
 
+test('a rename from the UI sticks and leaves the old queue to its next owner', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await p.call('join', 'ses_a', { name: 'alpha' })
+  const token = [...server.byToken].find(([, n]) => n === 'alpha')[0]
+  server.byToken.set(token, 'gamma')
+  await sleep(100) // a heartbeat reports the new name
+  await writeFile(join(p.dataDir, 'alpha_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'general' }) + '\n')
+  await sleep(150)
+  assert.equal(p.storage.get('session/ses_a').name, 'gamma')
+  assert.equal(server.byToken.get(token), 'gamma')
+  assert.deepEqual(p.prompts, [])
+  assert.match(await readFile(join(p.dataDir, 'alpha_queue.jsonl'), 'utf8'), /general/)
+})
+
+test('overlapping joins for one session end with one identity', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await Promise.allSettled([p.call('join', 'ses_a', { name: 'alpha' }), p.call('join', 'ses_a', { name: 'alpha' })])
+  assert.deepEqual([...server.byToken.values()], ['alpha'])
+  assert.equal(p.storage.get('session/ses_a').name, 'alpha')
+})
+
 test('leaving stops heartbeats and deliveries; cleanup stops everything', async t => {
   const p = await start()
   await p.call('join', 'ses_a', { name: 'alpha' })
