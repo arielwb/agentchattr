@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refuse to commit private runtime data, credentials or machine-specific config,
+# even when force-added past .gitignore. Enable with: git config core.hooksPath .githooks
+blocked=$(git diff --cached --name-only --diff-filter=ACMR | grep -E \
+  '(^|/)(data|uploads|\.venv|node_modules|\.agentchattr)/|(^|/)config\.local\.toml$|(^|/)\.env($|\.)|\.(pem|key|jsonl|taken|log)$|(^|/)(registry|renames|mcp_cursors|roles|settings|schedules)\.json$')
+if [ -n "$blocked" ]; then
+  echo "pre-commit: refusing to commit private runtime files:" >&2
+  echo "$blocked" | sed 's/^/  /' >&2
+  exit 1
+fi

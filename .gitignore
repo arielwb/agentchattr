@@ -21,3 +21,15 @@ docs/
 goals.py
 pr-reviews/
 agentchattr-*.zip
+
+# Private fork: runtime data, credentials and machine-specific config stay local.
+*.local.toml
+.env.*
+*.pem
+*.key
+*.jsonl
+*.taken
+registry.json
+renames.json
+node_modules/
+.agentchattr/
