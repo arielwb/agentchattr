@@ -4,9 +4,9 @@
 # Covers relocated data and upload directories too: their file names are fixed or random hex.
 blocked=$(git diff --cached --name-only --diff-filter=ACMR | grep -E \
   -e '(^|/)(data|uploads|\.venv|node_modules|\.agentchattr)/' \
-  -e '(^|/)[^/]*\.local\.toml$' -e '(^|/)\.env($|\.)' -e '\.(pem|key|jsonl|taken|log|pid)$' \
+  -e '(^|/)[^/]*\.local\.toml$' -e '(^|/)\.env($|\.)' -e '\.(pem|key|jsonl|taken|log|pid|tmp)$' \
   -e '(^|/)(registry|renames|mcp_cursors|roles|settings|schedules|rules|decisions|summaries|jobs|activities|session_runs|sessions|custom_templates|hats|todos|pins)\.json$' \
-  -e '(^|/)[0-9a-f]{32}(\.[A-Za-z0-9_-]+)?$')
+  -e '(^|/)([0-9a-f]{8}|[0-9a-f]{32})(\.[A-Za-z0-9_-]+)?$')
 if [ -n "$blocked" ]; then
   echo "pre-commit: refusing to commit private runtime files:" >&2
   echo "$blocked" | sed 's/^/  /' >&2

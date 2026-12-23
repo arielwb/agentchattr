@@ -13,9 +13,11 @@ running_pid() {
     pid=$(cat "$PID_FILE")
     # A stale PID file may name a reused PID: only trust it if that process is our server.
     case "$(ps -p "$pid" -o command= 2>/dev/null)" in
-        *.venv/bin/python\ run.py*) echo "$pid" ;;
+        *.venv/bin/python\ run.py*) ;;
         *) return 1 ;;
     esac
+    # ...started from this checkout, not another copy of agentchattr.
+    [ "$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = "$(pwd -P)" ] && echo "$pid"
 }
 
 ensure_venv() {

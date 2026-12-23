@@ -33,7 +33,6 @@ ALLOWED_URLS = {
 GUARD = '''
 import os, socket
 _log = os.environ["PRIVACY_GUARD_LOG"]
-open(_log + ".loaded", "w").close()  # proves the guard ran in the server process
 _ok = {"127.0.0.1", "::1", "localhost", "0.0.0.0", None, ""}
 def _note(what, host):
     if isinstance(host, bytes):
@@ -52,6 +51,7 @@ def getaddrinfo(host, *args, **kwargs):
     _note("resolve", host)
     return _getaddrinfo(host, *args, **kwargs)
 socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo
+open(_log + ".loaded", "w").close()  # written only once interception is installed
 '''
 
 
@@ -181,9 +181,10 @@ class PrivateFilesStayLocal(unittest.TestCase):
     PRIVATE = ["data/agentchattr_log.jsonl", "data/registry.json", "uploads/a.png", "config.local.toml",
                ".env", ".env.local", ".venv/bin/python", "opencode/node_modules/x/index.js", "server.log",
                "elsewhere/x_queue.jsonl", "certs/me.pem", "private/jobs.json", "private/summaries.json",
-               "private/session_runs.json", "other.local.toml", "data/server.pid"]
+               "private/session_runs.json", "other.local.toml", "data/server.pid",
+               "private/registry.tmp"]
     # Uploads in a relocated upload directory have random hex names only the hook can match.
-    HOOK_ONLY = ["files/0123456789abcdef0123456789abcdef.png"]
+    HOOK_ONLY = ["files/0123456789abcdef0123456789abcdef.png", "files/0123abcd.png"]
 
     @unittest.skipUnless(shutil.which("git") and (ROOT / ".git").exists(), "needs the git checkout")
     def test_gitignore_covers_private_files(self):

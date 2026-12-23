@@ -30,6 +30,7 @@ agentchattr-*.zip
 *.jsonl
 *.taken
 *.pid
+*.tmp
 registry.json
 renames.json
 mcp_cursors.json
