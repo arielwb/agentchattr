@@ -11,7 +11,11 @@ LOG_FILE="data/server.log"
 running_pid() {
     [ -f "$PID_FILE" ] || return 1
     pid=$(cat "$PID_FILE")
-    kill -0 "$pid" 2>/dev/null && echo "$pid"
+    # A stale PID file may name a reused PID: only trust it if that process is our server.
+    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+        *.venv/bin/python\ run.py*) echo "$pid" ;;
+        *) return 1 ;;
+    esac
 }
 
 ensure_venv() {
@@ -55,8 +59,8 @@ stop() {
     if pid=$(running_pid); then
         kill "$pid"
         i=0
-        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.25; i=$((i + 1)); done
-        kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+        while running_pid >/dev/null && [ "$i" -lt 20 ]; do sleep 0.25; i=$((i + 1)); done
+        running_pid >/dev/null && kill -9 "$pid"
         echo "agentchattr stopped."
     else
         echo "agentchattr is not running."
