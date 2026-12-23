@@ -1,7 +1,18 @@
 // Helpers for the agentchattr OpenCode plugin. No OpenCode imports, so they test under plain Node.
-import { readFile, rename, stat, unlink } from 'node:fs/promises'
+import { appendFile, readFile, rename, stat, unlink } from 'node:fs/promises'
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const RESERVED = new Set(['user', 'system', 'all', 'everyone', 'here'])
+
+// Names a session may ask for: what the web UI produces when renaming, minus human and broadcast names.
+export function validName(name) {
+  return typeof name === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(name) && !RESERVED.has(name)
+}
+
+// Server-assigned names become queue file names; refuse anything that could leave the data directory.
+export function queueName(name) {
+  return typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)
+}
 
 // Mirrors agents.py: unread notes expire after an hour, raw terminal commands after a minute.
 export const NOTE_MAX_AGE = 60 * 60
@@ -37,6 +48,12 @@ export async function takeNotes(queueFile, now = Date.now() / 1000) {
     if (now - (note.at ?? written) < maxAge) notes.push(note)
   }
   return notes
+}
+
+// Like agents.move_notes: keep the notes of an identity that was renamed before it read them.
+export async function moveNotes(oldFile, newFile) {
+  const notes = await takeNotes(oldFile)
+  if (notes.length) await appendFile(newFile, notes.map(note => JSON.stringify(note) + '\n').join(''))
 }
 
 async function exists(path) {
@@ -124,7 +141,7 @@ export class McpClient {
     if (this.token) headers.authorization = `Bearer ${this.token}`
     if (this.session) headers['mcp-session-id'] = this.session
     if (this.protocol) headers['mcp-protocol-version'] = this.protocol
-    const res = await this.fetch(this.url, { method: 'POST', headers, body: JSON.stringify(body) })
+    const res = await this.fetch(this.url, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error' })
     if (res.status === 404 && this.session) {
       this.session = null
       throw new SessionExpired('MCP session expired')
@@ -182,6 +199,6 @@ export class McpClient {
     const headers = { 'mcp-session-id': this.session }
     if (this.token) headers.authorization = `Bearer ${this.token}`
     this.session = null
-    await this.fetch(this.url, { method: 'DELETE', headers }).catch(() => {})
+    await this.fetch(this.url, { method: 'DELETE', headers, redirect: 'error' }).catch(() => {})
   }
 }

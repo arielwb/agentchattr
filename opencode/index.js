@@ -2,11 +2,9 @@
 // It talks only to agentchattr on loopback, and sends only what a session passes to its tools.
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { McpClient, loopbackUrl, promptsFor, takeNotes, toolInput, withIdentity } from './lib.js'
+import { McpClient, loopbackUrl, moveNotes, promptsFor, queueName, takeNotes, toolInput, validName, withIdentity } from './lib.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const HEARTBEAT_MS = 5000
-const POLL_MS = 1000
 const NAMESPACE = 'agentchattr'
 
 export default {
@@ -17,26 +15,41 @@ export default {
     const mcpUrl = loopbackUrl(options.mcpUrl ?? 'http://127.0.0.1:8200/mcp')
     const dataDir = resolve(options.dataDir ?? join(HERE, '..', 'data'))
     const base = options.base ?? 'opencode'
+    const heartbeatMs = options.heartbeatMs ?? 5000
+    const pollMs = options.pollMs ?? 1000
+    const retryMs = options.retryMs ?? 10_000
     const directory = ctx.location.directory
     const sessions = new Map()
     let catalog = (await ctx.storage.get('catalog')) ?? []
-    let polling = false
+    let disposed = false
+
+    const live = entry => !disposed && !entry.closed
+    const queueFile = name => join(dataDir, `${name}_queue.jsonl`)
 
     async function api(path, { method = 'GET', token, body } = {}) {
       const headers = {}
       if (token) headers.authorization = `Bearer ${token}`
       if (body !== undefined) headers['content-type'] = 'application/json'
-      const res = await fetch(`${web}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
+      const res = await fetch(`${web}${path}`, {
+        method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'error',
+      })
       const data = await res.json().catch(() => ({}))
       return { status: res.status, data }
     }
 
     async function save(sessionID, entry) {
+      if (!live(entry)) return
       await ctx.storage.set(`session/${sessionID}`, { name: entry.name, token: entry.token, label: entry.label ?? null, directory })
     }
 
-    function track(sessionID, record) {
-      const entry = { ...record, mcp: new McpClient(mcpUrl, record.token), rulesEpoch: 0, triggers: 0, busy: false }
+    // Restored identities are unverified: they deliver nothing until a heartbeat proves the token is still theirs.
+    function track(sessionID, record, verified) {
+      sessions.get(sessionID)?.mcp.close()
+      const entry = {
+        name: record.name, token: record.token, label: record.label ?? null, verified,
+        mcp: new McpClient(mcpUrl, record.token), rulesEpoch: 0, triggers: 0, busy: false,
+        pending: [], polling: false, retryAt: 0, closed: false,
+      }
       sessions.set(sessionID, entry)
       return entry
     }
@@ -49,6 +62,23 @@ export default {
       return data
     }
 
+    async function claim(entry, name) {
+      const reply = JSON.parse(await entry.mcp.callTool('chat_claim', { sender: entry.name, name }))
+      if (reply.confirmed_name !== name) throw new Error(`agentchattr kept the name ${reply.confirmed_name}, not ${name}`)
+      await rename(entry, name)
+    }
+
+    async function rename(entry, name) {
+      if (name === entry.name) return
+      if (!queueName(name)) {
+        entry.verified = false // never build a path from an unexpected name
+        return
+      }
+      const old = entry.name
+      entry.name = name
+      await moveNotes(queueFile(old), queueFile(name)).catch(() => {})
+    }
+
     async function refreshCatalog(entry) {
       const tools = (await entry.mcp.listTools())
         .map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: tool.inputSchema ?? {} }))
@@ -59,24 +89,24 @@ export default {
     }
 
     async function connect(sessionID, name) {
+      if (name !== undefined && !validName(name)) {
+        throw new Error('Chat names use 1-32 lowercase letters, digits and dashes, and cannot be user, system, all, everyone or here.')
+      }
       let entry = sessions.get(sessionID)
       if (!entry) {
         const stored = await ctx.storage.get(`session/${sessionID}`)
-        if (stored?.token) {
-          entry = track(sessionID, stored)
-          if ((await heartbeat(sessionID, entry)) === false) entry = undefined
+        if (stored?.token && queueName(stored.name)) {
+          entry = track(sessionID, stored, false)
+          if (!(await heartbeat(sessionID, entry))) entry = undefined
         }
       }
       if (!entry) {
         const registration = await register(name)
-        entry = track(sessionID, { name: registration.name, token: registration.token, label: name ?? null })
+        entry = track(sessionID, { name: registration.name, token: registration.token }, true)
         await save(sessionID, entry)
       }
-      if (name && entry.name !== name) {
-        await entry.mcp.callTool('chat_claim', { sender: entry.name, name })
-        await heartbeat(sessionID, entry)
-        entry.label = name
-      }
+      if (name && entry.name !== name) await claim(entry, name)
+      if (name) entry.label = name
       await save(sessionID, entry)
       await refreshCatalog(entry)
       return entry
@@ -87,6 +117,7 @@ export default {
       sessions.delete(sessionID)
       await ctx.storage.remove(`session/${sessionID}`)
       if (!entry) return
+      entry.closed = true
       await entry.mcp.close()
       await api(`/api/deregister/${encodeURIComponent(entry.name)}`, { method: 'POST', token: entry.token }).catch(() => {})
     }
@@ -101,29 +132,44 @@ export default {
       ].join('\n')
     }
 
-    // Returns false when the stored identity is gone and a fresh registration is needed.
+    // True when the identity is confirmed (possibly after re-registering), false when the
+    // server rejected it, undefined when the chat is unreachable.
     async function heartbeat(sessionID, entry) {
+      if (!live(entry)) return false
+      let result
       try {
-        const { status, data } = await api(`/api/heartbeat/${encodeURIComponent(entry.name)}`, {
+        result = await api(`/api/heartbeat/${encodeURIComponent(entry.name)}`, {
           method: 'POST', token: entry.token, body: { active: entry.busy },
         })
-        if (status === 409 || status === 403) {
-          const registration = await register(entry.label)
-          entry.name = registration.name
-          entry.token = registration.token
-          await entry.mcp.close()
-          entry.mcp = new McpClient(mcpUrl, entry.token)
-          await save(sessionID, entry)
-          return true
-        }
-        if (status === 200 && data.name && data.name !== entry.name) {
-          entry.name = data.name
-          await save(sessionID, entry)
-        }
-        return status === 200
       } catch {
-        return undefined // chat not running; keep the identity and retry
+        return undefined
       }
+      if (!live(entry)) return false
+      const { status, data } = result
+      if (status === 409 || status === 403) {
+        // The token is gone (deregistered or superseded). Start a new identity and take the name back.
+        entry.verified = false
+        try {
+          const registration = await register(entry.label)
+          if (!live(entry)) return false
+          await entry.mcp.close()
+          entry.token = registration.token
+          entry.name = registration.name
+          entry.mcp = new McpClient(mcpUrl, entry.token)
+          // Old notes stay put: the old name may already belong to someone else.
+          if (entry.label && entry.name !== entry.label) await claim(entry, entry.label).catch(() => {})
+          entry.verified = queueName(entry.name)
+          await save(sessionID, entry)
+          return entry.verified
+        } catch {
+          return undefined
+        }
+      }
+      if (status !== 200) return false
+      if (data.name && data.name !== entry.name) await rename(entry, data.name)
+      entry.verified = !data.name || data.name === entry.name
+      await save(sessionID, entry)
+      return entry.verified
     }
 
     async function decorate(entry, text) {
@@ -151,34 +197,32 @@ export default {
           return
         } catch { /* not an OpenCode command: send it as typed */ }
       }
-      await ctx.session.prompt({ sessionID, text: raw ? text : await decorate(entry, text), delivery: 'queue' })
+      const prompt = raw ? text : await decorate(entry, text)
+      if (!live(entry)) throw new Error('left agentchattr')
+      await ctx.session.prompt({ sessionID, text: prompt, delivery: 'queue' })
       if (!entry.busy && typeof ctx.session.wait === 'function') {
         entry.busy = true
         ctx.session.wait({ sessionID }).catch(() => {}).finally(() => { entry.busy = false })
       }
     }
 
-    async function poll() {
-      if (polling) return
-      polling = true
+    // Each session polls on its own, so one slow delivery never holds up another session.
+    async function poll(sessionID, entry) {
+      if (entry.polling || !entry.verified || !live(entry) || Date.now() < entry.retryAt) return
+      entry.polling = true
       try {
-        for (const [sessionID, entry] of sessions) {
-          let prompts
-          try {
-            prompts = promptsFor(await takeNotes(join(dataDir, `${entry.name}_queue.jsonl`)))
-          } catch { continue }
-          for (const prompt of prompts) {
-            try {
-              await deliver(sessionID, entry, prompt)
-            } catch (error) {
-              console.warn(`agentchattr: could not deliver to ${sessionID}: ${error.message}`)
-              if (await ctx.session.get({ sessionID }).then(() => false, () => true)) await disconnect(sessionID)
-              break
-            }
-          }
+        entry.pending.push(...promptsFor(await takeNotes(queueFile(entry.name))))
+        while (entry.pending.length && live(entry)) {
+          await deliver(sessionID, entry, entry.pending[0])
+          entry.pending.shift()
         }
+      } catch (error) {
+        if (!live(entry)) return
+        console.warn(`agentchattr: could not deliver to ${sessionID}: ${error.message}`)
+        if (await ctx.session.get({ sessionID }).then(() => false, () => true)) await disconnect(sessionID)
+        else entry.retryAt = Date.now() + retryMs // keep the prompts and try again
       } finally {
-        polling = false
+        entry.polling = false
       }
     }
 
@@ -197,7 +241,7 @@ export default {
       editor.add({
         name: 'join',
         description: 'Join the local agentchattr room as this session. Optional name sets the chat name others mention (for example "reviewer").',
-        input: { type: 'object', properties: { name: { type: 'string', description: 'Chat name, lowercase letters, digits and dashes' } } },
+        input: { type: 'object', properties: { name: { type: 'string', description: '1-32 lowercase letters, digits and dashes' } } },
         options: toolOptions,
         execute: async (input, context) => ({ content: joinedText(await connect(context.sessionID, input?.name?.trim() || undefined)) }),
       })
@@ -242,21 +286,27 @@ export default {
       })
     })
 
-    // Sessions that joined before a reload keep their identity.
+    // Sessions that joined before a reload keep their identity once a heartbeat confirms it.
     let cursor
     do {
       const page = await ctx.storage.scan({ prefix: 'session/', after: cursor })
       for (const { key, value } of page.entries) {
-        if (value?.directory === directory && value.token) track(key.slice('session/'.length), value)
+        if (value?.directory === directory && value.token && queueName(value.name)) {
+          const sessionID = key.slice('session/'.length)
+          void heartbeat(sessionID, track(sessionID, value, false))
+        }
       }
       cursor = page.next
     } while (cursor)
 
     const beat = setInterval(() => {
       for (const [sessionID, entry] of sessions) void heartbeat(sessionID, entry)
-    }, HEARTBEAT_MS)
-    const watch = setInterval(() => void poll(), POLL_MS)
+    }, heartbeatMs)
+    const watch = setInterval(() => {
+      for (const [sessionID, entry] of sessions) void poll(sessionID, entry)
+    }, pollMs)
     return () => {
+      disposed = true
       clearInterval(beat)
       clearInterval(watch)
       for (const entry of sessions.values()) void entry.mcp.close()
