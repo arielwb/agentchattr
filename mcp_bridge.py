@@ -871,7 +871,8 @@ def chat_claim(sender: str, name: str = "", ctx: Context | None = None) -> str:
     if not registry:
         return "Error: registry not available."
     target = name.strip() if name.strip() else None
-    result = registry.claim(sender, target)
+    # An authenticated caller may only claim for its own instance, never a sibling.
+    result = registry.claim(sender, target, exact=_authenticated_instance(ctx) is not None)
     if isinstance(result, str):
         return f"Error: {result}"
     # Touch presence with the CONFIRMED name (may differ from sender)

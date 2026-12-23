@@ -300,7 +300,7 @@ class RuntimeRegistry:
 
     # --- Identity Claim ---
 
-    def claim(self, sender: str, target_name: str | None = None) -> dict | str:
+    def claim(self, sender: str, target_name: str | None = None, exact: bool = False) -> dict | str:
         """Claim an identity. Returns instance dict on success, error string on failure.
 
         Family-based matching: sender can be a base family name (e.g. 'claude')
@@ -309,6 +309,8 @@ class RuntimeRegistry:
         - sender='claude', no target: assign first unclaimed claude instance
         - sender='claude', target='claude-music': assign unclaimed instance AND rename
         - sender='claude-2' (exact match): confirm that specific instance
+        - exact=True: the caller is authenticated as `sender`, so only that instance
+          is claimed, even when its name is the family name (slot 1)
         """
         error = None
         result = None
@@ -320,7 +322,7 @@ class RuntimeRegistry:
             # If sender is a base family name, use family-based matching
             # (don't exact-match the slot-1 instance — that causes both
             # callers to claim the same identity)
-            if sender in self._bases:
+            if sender in self._bases and not exact:
                 # Find first unclaimed (pending) instance in this family
                 for candidate in self._instances.values():
                     if candidate.base == sender and candidate.state == "pending":
