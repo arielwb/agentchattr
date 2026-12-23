@@ -54,6 +54,10 @@ reloads, chat restarts and moves to another directory.
 To remove an agent, run `/agentchattr leave` in its session, or send `@reviewer //agentchattr leave`
 as a whole message in the chat. Neither starts the agent.
 
+To compact an agent's OpenCode session, send `@reviewer //compact` as a whole message in the chat.
+It runs before the agent's next model call, ahead of queued mentions. If OpenCode refuses, the
+plugin logs a warning and drops the request; the agent never sees `/compact` as a prompt.
+
 ## Privacy
 
 **Stored locally**, owner-only when started with the script:

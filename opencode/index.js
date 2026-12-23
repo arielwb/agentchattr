@@ -269,6 +269,15 @@ export default {
 
     async function deliver(sessionID, entry, { text, raw }) {
       const command = raw && text.match(/^\/(\S+)\s*([\s\S]*)$/)
+      if (command?.[1] === 'compact') {
+        // Built into OpenCode, not a registered command. One attempt: a late retry would hold up mentions.
+        try {
+          await ctx.session.compact({ sessionID })
+        } catch (error) {
+          console.warn(`agentchattr: could not compact ${sessionID}: ${error.message}`)
+        }
+        return
+      }
       if (command) {
         try {
           await ctx.session.command({ sessionID, name: command[1], text: command[2] })

@@ -53,12 +53,13 @@ function fakeServer() {
   return server
 }
 
-async function start({ storage = new Map(), failPrompts = 0, directory = '/work', dataDir } = {}) {
+async function start({ storage = new Map(), failPrompts = 0, failCompact = false, directory = '/work', dataDir } = {}) {
   dataDir ??= await mkdtemp(join(tmpdir(), 'agentchattr-plugin-'))
   const tools = new Map()
   const commands = new Map()
   const prompts = []
   const notes = []
+  const compactions = []
   let toolTransform
   const runTools = () => {
     tools.clear()
@@ -82,13 +83,20 @@ async function start({ storage = new Map(), failPrompts = 0, directory = '/work'
       },
       get: async () => ({}),
       synthetic: async input => { notes.push(input) },
-      command: async () => { throw new Error('no command') },
+      command: async ({ sessionID, name, text }) => {
+        if (!commands.has(name)) throw new Error(`Command not found: ${name}`)
+        await commands.get(name).execute({ sessionID, prompt: { text } })
+      },
+      compact: async input => {
+        compactions.push(input)
+        if (failCompact) throw new Error('cannot compact')
+      },
     },
   }
   const cleanup = await plugin.setup(ctx)
   const call = async (tool, sessionID, input = {}) => (await tools.get(tool).execute(input, { sessionID })).content
   const command = (sessionID, text) => commands.get('agentchattr').execute({ sessionID, prompt: { text } })
-  return { ctx, dataDir, tools, commands, prompts, notes, storage, cleanup, call, command }
+  return { ctx, dataDir, tools, commands, prompts, notes, compactions, storage, cleanup, call, command }
 }
 
 let server
@@ -257,4 +265,47 @@ test('prompts already taken are delivered before a moved session is handed over'
   await moved.call('chat_send', 'ses_a', { message: 'hi' })
   await sleep(250)
   assert.equal(old.prompts.length + moved.prompts.length, 1)
+})
+
+const sendRaw = (p, name, prompt) =>
+  writeFile(join(p.dataDir, `${name}_queue.jsonl`), JSON.stringify({ at: Date.now() / 1000, channel: 'general', prompt, raw: true }) + '\n')
+
+test('//compact compacts the session and sends no prompt', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await p.command('ses_a', 'alpha')
+  await p.command('ses_b', 'beta')
+  await sendRaw(p, 'alpha', '/compact')
+  await sleep(150)
+  assert.deepEqual(p.prompts, [])
+  assert.deepEqual(p.compactions, [{ sessionID: 'ses_a' }])
+})
+
+test('a failed //compact is dropped, not sent as a prompt, and later mentions still arrive', async t => {
+  const p = await start({ failCompact: true })
+  t.after(p.cleanup)
+  await p.command('ses_a', 'alpha')
+  await sendRaw(p, 'alpha', '/compact')
+  await sleep(200) // several retry intervals
+  assert.deepEqual(p.prompts, [])
+  assert.equal(p.compactions.length, 1)
+  await writeFile(join(p.dataDir, 'alpha_queue.jsonl'), JSON.stringify({ at: Date.now() / 1000, channel: 'dev' }) + '\n')
+  await sleep(150)
+  assert.equal(p.prompts.length, 1)
+  assert.match(p.prompts[0].text, /#dev/)
+})
+
+test('other // commands run in OpenCode, and unknown ones are sent as typed', async t => {
+  const p = await start()
+  t.after(p.cleanup)
+  await p.command('ses_a', 'alpha')
+  await sendRaw(p, 'alpha', '/unknown thing')
+  await sleep(150)
+  assert.deepEqual(p.prompts.map(x => x.text), ['/unknown thing'])
+  await sendRaw(p, 'alpha', '/agentchattr leave')
+  await sleep(150)
+  assert.equal(p.storage.has('session/ses_a'), false)
+  assert.equal(p.notes.at(-1).text, 'Left agentchattr.')
+  assert.equal(p.prompts.length, 1)
+  assert.deepEqual(p.compactions, [])
 })
